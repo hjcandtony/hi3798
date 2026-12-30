@@ -220,6 +220,30 @@ sudo ln -sf /usr/local/sbin/factory-reset "$ROOTFS_DIR/usr/local/sbin/reset-clea
 # Shell syntax check of recovery script before packing
 bash -n "$ROOTFS_DIR/usr/local/sbin/factory-reset"
 
+# Include Chinese recovery guide inside rootfs (also packed into payload for persistence after reset)
+[ -f "$REC_SRC/RECOVERY-README.txt" ] || { echo "Missing $REC_SRC/RECOVERY-README.txt" >&2; exit 1; }
+sudo cp -f "$REC_SRC/RECOVERY-README.txt" "$ROOTFS_DIR/root/RECOVERY-README.txt"
+sudo chmod 644 "$ROOTFS_DIR/root/RECOVERY-README.txt"
+
+# Static SSH login banner (/etc/motd is printed by pam_motd on Ubuntu 20.04)
+sudo rm -f "$ROOTFS_DIR/etc/motd"
+sudo tee "$ROOTFS_DIR/etc/motd" >/dev/null <<'EOF'
+========================================================================
+  EC6108V9C 纯净最小系统 | 内置免 TTL 恢复出厂 (factory-reset)
+========================================================================
+  恢复出厂干净系统（会清空个人数据和已装软件）:
+      factory-reset            # 交互确认，输入 YES 后自动还原并重启
+      factory-reset -y         # 免确认，立即还原并重启
+
+  预先把干净底包写入 backup 分区 (mmcblk0p8):
+      factory-reset --seed-only
+
+  还原后登录: root / 1234 (首登强制改密；IP 由路由器 DHCP 分配)
+  完整中文说明:  cat /root/RECOVERY-README.txt
+========================================================================
+EOF
+sudo chmod 644 "$ROOTFS_DIR/etc/motd"
+
 # Build the pristine rootfs tarball (excludes virtual mount contents & the tarball itself)
 echo "==> Creating pristine recovery payload archive"
 sudo tar --numeric-owner -cpf - \
@@ -236,7 +260,7 @@ sudo chmod 644 "$ROOTFS_DIR/usr/lib/recovery/payload.tar.gz"
 ls -lh "$ROOTFS_DIR/usr/lib/recovery/payload.tar.gz"
 # Self-check: archive must contain key system and recovery files
 tar -tzf "$ROOTFS_DIR/usr/lib/recovery/payload.tar.gz" > /tmp/payload-list.txt
-for required in ./etc/shadow ./bin/busybox ./usr/local/sbin/factory-reset ./usr/lib/recovery/busybox ./etc/systemd/network/05-dhcp-mac.network; do
+for required in ./etc/shadow ./bin/busybox ./usr/local/sbin/factory-reset ./usr/lib/recovery/busybox ./etc/systemd/network/05-dhcp-mac.network ./root/RECOVERY-README.txt ./etc/motd; do
   grep -qx "$required" /tmp/payload-list.txt || { echo "Payload archive missing $required" >&2; exit 1; }
 done
 rm -f /tmp/payload-list.txt

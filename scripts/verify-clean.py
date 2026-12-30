@@ -26,6 +26,7 @@ EXTRA_ROOT_ALLOW = {
     "/etc/ssh/ssh_host_ed25519_key", "/etc/ssh/ssh_host_ed25519_key.pub",
     "/etc/ssh/ssh_host_dsa_key", "/etc/ssh/ssh_host_dsa_key.pub",
     "/usr/local/sbin/factory-reset", "/usr/local/sbin/reset-clean",
+    "/etc/motd", "/root/RECOVERY-README.txt",
 }
 STRICT_DIRS = ["/opt", "/usr/local/bin", "/usr/local/sbin", "/usr/local/lib",
                "/etc/sudoers.d", "/etc/cron.d", "/etc/cron.daily",
