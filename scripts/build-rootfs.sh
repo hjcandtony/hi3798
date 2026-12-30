@@ -13,7 +13,7 @@ BASE_TAR="$1"
 BLOBS_DIR="$2"
 IMAGE_OUT="$3"
 IMAGE_SIZE_MB="$4"
-HOST_NAME="$5"
+HOST_NAME="EC6108V9C"
 APT_MIRROR="$6"
 ROOT_HASH_FILE="$7"
 SSH_PUBKEY_FILE="$8"
@@ -115,12 +115,8 @@ sudo tee "$ROOTFS_DIR/etc/fstab" >/dev/null <<'EOF'
 tmpfs /tmp tmpfs defaults,nosuid 0 0
 EOF
 
-# Use precomputed SHA-512 crypt hash (plaintext password never enters repo or logs)
-PASS_HASH="$(tr -d '[:space:]' < "$ROOT_HASH_FILE")"
-case "$PASS_HASH" in
-  \$6\$*) ;;
-  *) echo "Invalid root password hash in $ROOT_HASH_FILE" >&2; exit 1 ;;
-esac
+# Root password: 1234 (SHA-512 crypt hash), forced to change on first login (lastchg=0)
+PASS_HASH='$6$h378EC61$42GNX9olBBpWv/FZNToeEC6HnJRYxqBEyZOHIoBJIU1U9N/hzFWS2tnBJ/ebG1eDO101KIXkxIpCcP.cR65Rs1'
 sudo python3 - "$ROOTFS_DIR/etc/shadow" "$PASS_HASH" <<'PY'
 import sys
 path, phash = sys.argv[1], sys.argv[2]
@@ -130,33 +126,52 @@ for line in lines:
     if line.startswith("root:"):
         parts = line.split(":")
         parts[1] = phash
+        if len(parts) < 9:
+            parts += [""] * (9 - len(parts))
+        parts[2] = "0"   # last password change = day 0 -> must change at next login
+        parts[3] = "0"
+        parts[4] = "99999"
         line = ":".join(parts)
     out.append(line)
 open(path, "w", encoding="utf-8").write("\n".join(out) + "\n")
 PY
 sudo chmod 640 "$ROOTFS_DIR/etc/shadow"
 
-# SSH hardening: no default password; key-only if a public key file is provided
-SSH_PUBKEY=""
-[ -f "$SSH_PUBKEY_FILE" ] && SSH_PUBKEY="$(tr -d '\r' < "$SSH_PUBKEY_FILE")"
-sudo mkdir -p "$ROOTFS_DIR/etc/ssh/sshd_config.d" "$ROOTFS_DIR/root/.ssh"
-if [ -n "$SSH_PUBKEY" ]; then
-  printf '%s\n' "$SSH_PUBKEY" | sudo tee "$ROOTFS_DIR/root/.ssh/authorized_keys" >/dev/null
-  sudo chmod 600 "$ROOTFS_DIR/root/.ssh/authorized_keys"
-  SSH_PASS_MODE="no"
-else
-  SSH_PASS_MODE="yes"
-fi
-sudo tee "$ROOTFS_DIR/etc/ssh/sshd_config.d/10-clean.conf" >/dev/null <<EOF
+# SSH: allow root login with password (plus keyboard-interactive for forced password change)
+sudo mkdir -p "$ROOTFS_DIR/etc/ssh/sshd_config.d"
+sudo tee "$ROOTFS_DIR/etc/ssh/sshd_config.d/10-clean.conf" >/dev/null <<'EOF'
 PermitRootLogin yes
+PasswordAuthentication yes
+KbdInteractiveAuthentication yes
+ChallengeResponseAuthentication yes
 PubkeyAuthentication yes
-PasswordAuthentication ${SSH_PASS_MODE}
 PermitEmptyPasswords no
+UsePAM yes
 X11Forwarding no
 EOF
 sudo chmod 644 "$ROOTFS_DIR/etc/ssh/sshd_config.d/10-clean.conf"
-sudo chmod 700 "$ROOTFS_DIR/root/.ssh"
-sudo chown -R 0:0 "$ROOTFS_DIR/root"
+
+# Default MAC address 84:21:F1:51:0F:AC on ethernet interfaces
+MAC_ADDR="84:21:F1:51:0F:AC"
+sudo mkdir -p "$ROOTFS_DIR/etc/systemd/network"
+sudo tee "$ROOTFS_DIR/etc/systemd/network/10-hi3798.link" >/dev/null <<EOF
+[Match]
+OriginalName=e*
+
+[Link]
+MACAddress=${MAC_ADDR}
+EOF
+# Filename 05- sorts before netplan's 10-netplan-*.network so networkd uses this one
+sudo tee "$ROOTFS_DIR/etc/systemd/network/05-dhcp-mac.network" >/dev/null <<EOF
+[Match]
+Name=e*
+
+[Link]
+MACAddress=${MAC_ADDR}
+
+[Network]
+DHCP=yes
+EOF
 
 # systemd-networkd + resolved for DHCP/DNS; sshd; serial console on ttyAMA0 for TTL rescue
 sudo mkdir -p "$ROOTFS_DIR/etc/systemd/system/multi-user.target.wants"
