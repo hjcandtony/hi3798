@@ -1,0 +1,158 @@
+name: Build Clean Minimal Firmware (Hi3798MV100)
+
+# Self-contained workflow: factory kernel/modules/bootargs live in factory/,
+# root password SHA-512 hash lives in config/root.hash (no plaintext in repo).
+# Runs on push to main or manually via workflow_dispatch.
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      image_size_mb:
+        description: "rootfs ext4 image size in MiB"
+        required: true
+        default: "1024"
+      hostname:
+        description: "Hostname"
+        required: true
+        default: "hi3798-clean"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+
+    env:
+      IMAGE_SIZE_MB: ${{ github.event.inputs.image_size_mb || '1024' }}
+      HOST_NAME: ${{ github.event.inputs.hostname || 'hi3798-clean' }}
+      APT_MIRROR: "http://ports.ubuntu.com/ubuntu-ports"
+      BASE_URL: "https://cdimage.ubuntu.com/ubuntu-base/releases/20.04.5/release/ubuntu-base-20.04.5-base-armhf.tar.gz"
+      BASE_URL_FALLBACK: "https://old-releases.ubuntu.com/ubuntu-base/releases/20.04.5/release/ubuntu-base-20.04.5-base-armhf.tar.gz"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Register QEMU binfmt_misc for armhf
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm
+
+      - name: Install host build tools
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            qemu-user-static e2fsprogs coreutils wget curl ca-certificates tar gzip python3 openssl
+
+      - name: Download official Ubuntu 20.04.5 armhf base
+        shell: bash
+        run: |
+          set -e
+          if curl -fsSLI "${BASE_URL}" >/dev/null 2>&1; then
+            URL="${BASE_URL}"
+          else
+            echo "Primary base URL unavailable, trying fallback"
+            URL="${BASE_URL_FALLBACK}"
+          fi
+          echo "Downloading: $URL"
+          curl -fL --retry 3 -o ubuntu-base.tar.gz "$URL"
+          echo "SHA256: $(sha256sum ubuntu-base.tar.gz | awk '{print $1}')"
+          SUMS_URL="$(dirname "$URL")/SHA256SUMS"
+          if curl -fsSL -o SHA256SUMS.base "$SUMS_URL" 2>/dev/null; then
+            grep "ubuntu-base-20.04.5-base-armhf.tar.gz" SHA256SUMS.base | sha256sum -c - \
+              || { echo "::error::Ubuntu base checksum mismatch"; exit 1; }
+            echo "Official checksum verified."
+          else
+            echo "::warning::SHA256SUMS not available at $SUMS_URL; continuing."
+          fi
+
+      - name: Verify factory blobs and config
+        shell: bash
+        run: |
+          set -e
+          for f in factory/hi_kernel-mv100-32.bin factory/bootargs9-32.bin factory/emmc_TTL-hi3798mv100-32.xml config/root.hash; do
+            test -s "$f" || { echo "::error::missing $f"; exit 1; }
+          done
+          test -d factory/modules/4.4.35_ecoo_81082668 || { echo "::error::kernel modules missing"; exit 1; }
+          sha256sum factory/*.* | head -20
+
+      - name: Build minimal rootfs + run cleanliness gate
+        shell: bash
+        run: |
+          sudo bash scripts/build-rootfs.sh \
+            "ubuntu-base.tar.gz" \
+            "factory" \
+            "rootfs-clean.img" \
+            "${IMAGE_SIZE_MB}" \
+            "${HOST_NAME}" \
+            "${APT_MIRROR}" \
+            "config/root.hash" \
+            "config/ssh_authorized_key.pub"
+
+      - name: Generate clean HiTool XML
+        shell: bash
+        run: |
+          python3 scripts/make_hitool_xml.py \
+            --template factory/emmc_TTL-hi3798mv100-32.xml \
+            --rootfs-image rootfs-clean.img \
+            --output rootfs-clean.xml \
+            --only-rootfs
+
+      - name: Assemble dist and release notes
+        shell: bash
+        run: |
+          set -e
+          mkdir -p dist/factory
+          cp rootfs-clean.img rootfs-clean.xml CLEANLINESS-REPORT.txt dist/
+          for f in fastboot-hi3798mdmo1g.bin bootargs9-32.bin baseparam.img pq_param.bin logo.img hi_kernel-mv100-32.bin; do
+            [ -f "factory/$f" ] && cp "factory/$f" dist/factory/
+          done
+          (cd dist && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+          {
+            echo "## Hi3798MV100 Clean Minimal Firmware"
+            echo ""
+            echo "- Build time (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "- Base: official ubuntu-base 20.04.5 armhf"
+            echo "- Packages: ubuntu-minimal + openssh-server + netplan.io + ca-certificates only"
+            echo "- Kernel/uImage & U-Boot: reused factory binaries (not rebuilt from source)"
+            echo "- Kernel modules: factory /usr/lib/modules/4.4.35_ecoo_81082668 only"
+            echo "- rootfs-clean.img: ${IMAGE_SIZE_MB} MiB ext4, SHA-512 password auth configured, SSH key-only"
+            echo "- Flash with HiTool using rootfs-clean.xml (only rootfs partition selected, Start=610M)"
+            echo ""
+            echo "### Cleanliness Gate Report"
+            echo '```'
+            cat CLEANLINESS-REPORT.txt
+            echo '```'
+            echo "### SHA256SUMS"
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+          } > RELEASE-NOTES.md
+          cp RELEASE-NOTES.md dist/BUILD-INFO.txt
+          ls -lh dist dist/factory
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hi3798-clean-firmware
+          path: dist/
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: clean-${{ github.run_number }}
+          name: Clean Minimal Firmware #${{ github.run_number }}
+          body_path: RELEASE-NOTES.md
+          files: |
+            dist/rootfs-clean.img
+            dist/rootfs-clean.xml
+            dist/SHA256SUMS
+            dist/CLEANLINESS-REPORT.txt
+            dist/factory/*
+          fail_on_unmatched_files: false
