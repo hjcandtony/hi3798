@@ -2,11 +2,12 @@ name: Build Clean Minimal Firmware (Hi3798MV100)
 
 # Self-contained workflow: factory kernel/modules/bootargs live in factory/,
 # root password SHA-512 hash lives in config/root.hash (no plaintext in repo).
-# Runs on push to main or manually via workflow_dispatch.
+# MANUAL BUILD ONLY: runs ONLY when you click "Run workflow" (no auto build on push).
+# Every run & Release title carries UTC build time and commit SHA so you can tell builds apart.
+
+run-name: "Manual Clean Rootfs Build #${{ github.run_number }}"
 
 on:
-  push:
-    branches: [ main ]
   workflow_dispatch:
     inputs:
       image_size_mb:
@@ -115,8 +116,17 @@ jobs:
         shell: bash
         run: |
           set -e
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          BUILD_TIME="$(date -u +%Y-%m-%d_%H:%M)"
+          BUILD_TAG="clean-$(date -u +%Y%m%d-%H%M%S)-${SHORT_SHA}"
+          {
+            echo "SHORT_SHA=${SHORT_SHA}"
+            echo "BUILD_TIME=${BUILD_TIME}"
+            echo "BUILD_TAG=${BUILD_TAG}"
+          } >> "$GITHUB_ENV"
           mkdir -p dist/factory
           cp rootfs-clean.img rootfs-clean.xml CLEANLINESS-REPORT.txt dist/
+          cp scripts/recovery/RECOVERY-README.txt dist/RECOVERY-README.txt
           for f in fastboot-hi3798mdmo1g.bin bootargs9-32.bin baseparam.img pq_param.bin logo.img hi_kernel-mv100-32.bin; do
             [ -f "factory/$f" ] && cp "factory/$f" dist/factory/
           done
@@ -124,13 +134,24 @@ jobs:
           {
             echo "## Hi3798MV100 Clean Minimal Firmware"
             echo ""
-            echo "- Build time (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "- **Build time (UTC):** $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "- **Git commit (code version):** \`${{ github.sha }}\` (short: \`${SHORT_SHA}\`)"
+            echo "- **Trigger mode:** manual only (Run workflow; auto build on git push is OFF)"
             echo "- Base: official ubuntu-base 20.04.5 armhf"
-            echo "- Packages: ubuntu-minimal + openssh-server + netplan.io + ca-certificates only"
+            echo "- Packages: ubuntu-minimal + openssh-server + netplan.io + ca-certificates + busybox-static"
             echo "- Kernel/uImage & U-Boot: reused factory binaries (not rebuilt from source)"
             echo "- Kernel modules: factory /usr/lib/modules/4.4.35_ecoo_81082668 only"
-            echo "- rootfs-clean.img: ${IMAGE_SIZE_MB} MiB ext4, SHA-512 password auth configured, SSH key-only"
+            echo "- rootfs-clean.img: ${IMAGE_SIZE_MB} MiB ext4, root password 1234 (forced change on 1st login), SSH password enabled"
             echo "- Flash with HiTool using rootfs-clean.xml (only rootfs partition selected, Start=610M)"
+            echo ""
+            echo "### Factory reset (no TTL needed after this flash)"
+            echo '```'
+            echo "factory-reset            # interactive: type YES within 30s to reset & reboot"
+            echo "factory-reset -y         # reset immediately & reboot (no confirmation)"
+            echo "factory-reset --seed-only# write clean payload to backup partition (mmcblk0p8) only"
+            echo "cat /root/RECOVERY-README.txt  # full Chinese guide on the box (also shown in SSH login banner)"
+            echo '```'
+            echo "Full guide is also attached below as RECOVERY-README.txt and stored in the repo at scripts/recovery/RECOVERY-README.txt."
             echo ""
             echo "### Cleanliness Gate Report"
             echo '```'
@@ -147,7 +168,7 @@ jobs:
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
         with:
-          name: hi3798-clean-firmware
+          name: hi3798-clean-firmware-${{ github.run_number }}-${{ env.SHORT_SHA }}
           path: dist/
           retention-days: 30
           if-no-files-found: error
@@ -155,13 +176,14 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: clean-${{ github.run_number }}
-          name: Clean Minimal Firmware #${{ github.run_number }}
+          tag_name: ${{ env.BUILD_TAG }}
+          name: Clean Firmware ${{ env.BUILD_TIME }} UTC (commit ${{ env.SHORT_SHA }}, run #${{ github.run_number }})
           body_path: RELEASE-NOTES.md
           files: |
             dist/rootfs-clean.img
             dist/rootfs-clean.xml
             dist/SHA256SUMS
             dist/CLEANLINESS-REPORT.txt
+            dist/RECOVERY-README.txt
             dist/factory/*
           fail_on_unmatched_files: false
