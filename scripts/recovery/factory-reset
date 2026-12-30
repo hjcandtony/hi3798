@@ -25,13 +25,14 @@ if grep -q "^$BACKUP_DEV " /proc/mounts 2>/dev/null; then
   echo "$BACKUP_DEV is mounted; refusing to continue." >&2
   exit 1
 fi
-if [ ! -f "$PAYLOAD_IN_ROOTFS" ]; then
-  echo "Bundled payload missing: $PAYLOAD_IN_ROOTFS" >&2
-  exit 1
-fi
 
 MODE="${1:-}"
 if [ "$MODE" = "--seed-only" ]; then
+  if [ ! -f "$PAYLOAD_IN_ROOTFS" ]; then
+    echo "Bundled payload missing in rootfs; verifying existing backup partition payload..." >&2
+    python3 "$SEED_TOOL" verify "$BACKUP_DEV"
+    exit 0
+  fi
   python3 "$SEED_TOOL" seed "$BACKUP_DEV" "$PAYLOAD_IN_ROOTFS"
   exit 0
 fi
@@ -51,8 +52,20 @@ if [ "$MODE" != "-y" ] && [ "$MODE" != "--yes" ]; then
 fi
 
 echo "==> [1/4] Ensuring clean recovery payload is stored in backup partition ($BACKUP_DEV)"
-if ! python3 "$SEED_TOOL" status "$BACKUP_DEV" "$PAYLOAD_IN_ROOTFS"; then
-  python3 "$SEED_TOOL" seed "$BACKUP_DEV" "$PAYLOAD_IN_ROOTFS"
+if [ -f "$PAYLOAD_IN_ROOTFS" ]; then
+  if ! python3 "$SEED_TOOL" status "$BACKUP_DEV" "$PAYLOAD_IN_ROOTFS"; then
+    echo "    Seeding backup partition (this takes about 1 minute)..."
+    if ! python3 "$SEED_TOOL" seed "$BACKUP_DEV" "$PAYLOAD_IN_ROOTFS"; then
+      echo "ERROR: failed to write clean payload to backup partition. Aborting BEFORE wiping rootfs." >&2
+      exit 1
+    fi
+  fi
+else
+  echo "    Bundled payload not in rootfs; verifying existing backup partition payload directly."
+  if ! python3 "$SEED_TOOL" verify "$BACKUP_DEV"; then
+    echo "ERROR: backup partition has no valid recovery payload. Aborting BEFORE wiping rootfs." >&2
+    exit 1
+  fi
 fi
 
 echo "==> [2/4] Loading recovery payload and static busybox into RAM (tmpfs)"
@@ -60,38 +73,60 @@ RAMDIR="/run/factory-reset-ram"
 umount -l "$RAMDIR" 2>/dev/null || true
 rm -rf "$RAMDIR"
 mkdir -p "$RAMDIR/bin" "$RAMDIR/oldroot"
-mount -t tmpfs -o size=256m tmpfs "$RAMDIR"
+mount -t tmpfs tmpfs "$RAMDIR"
 mkdir -p "$RAMDIR/bin"
 
 cp -f /usr/lib/recovery/busybox "$RAMDIR/bin/busybox"
 chmod 755 "$RAMDIR/bin/busybox"
-for app in sh rm find tar zcat gzip dd sync reboot mount umount mkdir ls cat echo sleep; do
+for app in sh rm find tar zcat gzip dd sync reboot mount umount mkdir ls cat echo sleep cp chmod; do
   ln -sf /bin/busybox "$RAMDIR/bin/$app"
 done
 
 # Prefer the verified payload from the independent backup partition; fallback to bundled copy
 if python3 "$SEED_TOOL" extract "$BACKUP_DEV" "$RAMDIR/payload.tar.gz"; then
   echo "    Using payload from backup partition."
-else
+elif [ -f "$PAYLOAD_IN_ROOTFS" ]; then
   echo "    WARNING: backup partition read failed, using bundled payload copy."
   cp -f "$PAYLOAD_IN_ROOTFS" "$RAMDIR/payload.tar.gz"
+else
+  echo "ERROR: cannot load a valid recovery payload from backup partition or rootfs. Aborting." >&2
+  umount "$RAMDIR" 2>/dev/null || true
+  exit 1
 fi
+chmod 644 "$RAMDIR/payload.tar.gz"
 
 cat > "$RAMDIR/work.sh" <<'EOS'
 #!/bin/sh
 export PATH=/bin
 cd /oldroot || /bin/busybox reboot -f
+echo "    Verifying recovery archive integrity before touching rootfs..."
+if ! /bin/busybox zcat /payload.tar.gz | /bin/busybox tar -tf - >/dev/null; then
+  echo "    FATAL: archive failed integrity/decompress test. Rootfs NOT modified. Rebooting..."
+  /bin/busybox sync
+  /bin/busybox sleep 3
+  /bin/busybox reboot -f
+  exit 1
+fi
 echo "    Erasing old rootfs contents..."
 for p in /oldroot/* /oldroot/.[!.]* /oldroot/..?*; do
   if [ -e "$p" ] || [ -L "$p" ]; then
     /bin/busybox rm -rf "$p"
   fi
 done
-/bin/busybox mkdir -p /oldroot/dev /oldroot/proc /oldroot/sys /oldroot/run /oldroot/tmp
+/bin/busybox mkdir -p /oldroot/dev /oldroot/proc /oldroot/sys /oldroot/run /oldroot/tmp /oldroot/lost+found
 echo "    Unpacking clean factory rootfs..."
-/bin/busybox zcat /payload.tar.gz | /bin/busybox tar -xf - -C /oldroot
-/bin/busybox sync
-echo "    Reset complete. Rebooting now..."
+if /bin/busybox zcat /payload.tar.gz | /bin/busybox tar -xf - -C /oldroot; then
+  # Keep a bundled copy in the restored rootfs too, so future resets and --seed-only work identically
+  /bin/busybox mkdir -p /oldroot/usr/lib/recovery
+  /bin/busybox cp /payload.tar.gz /oldroot/usr/lib/recovery/payload.tar.gz
+  /bin/busybox chmod 644 /oldroot/usr/lib/recovery/payload.tar.gz
+  echo "    Restoring bundled recovery payload and syncing..."
+  /bin/busybox sync
+  echo "    Reset complete. Rebooting now..."
+else
+  echo "    ERROR during unpack; syncing and rebooting..."
+  /bin/busybox sync
+fi
 /bin/busybox reboot -f
 # Fallback if reboot binary failed
 /bin/busybox reboot

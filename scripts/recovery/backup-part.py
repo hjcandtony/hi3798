@@ -9,9 +9,10 @@ Layout on the partition:
   [1MiB .. 1MiB+size)         gzip-compressed tar archive of clean rootfs
 
 Commands:
-  status   DEV PAYLOAD           -> exit 0 if DEV already holds a valid payload with same sha256
-  seed     DEV PAYLOAD           -> write PAYLOAD into DEV and verify by full read-back
-  extract  DEV OUT               -> verify and extract payload from DEV to OUT
+  status   DEV [PAYLOAD]       -> exit 0 if DEV holds a valid payload (matching PAYLOAD sha256 if given)
+  verify   DEV                 -> exit 0 if DEV holds an intact payload (header + sha256 check)
+  seed     DEV PAYLOAD         -> write PAYLOAD into DEV and verify by full read-back
+  extract  DEV OUT             -> verify and extract payload from DEV to OUT
 """
 import hashlib
 import os
@@ -82,12 +83,25 @@ def read_partition_payload(dev, out_path=None):
 
 
 def main():
-    cmd, dev, path = sys.argv[1], sys.argv[2], sys.argv[3]
+    cmd = sys.argv[1]
+    dev = sys.argv[2]
+    path = sys.argv[3] if len(sys.argv) > 3 else None
     expected_dev_size = 512 * 1024 * 1024
     ds = dev_size(dev)
     if not (500 * 1024 * 1024 <= ds <= 540 * 1024 * 1024):
         raise SystemExit("Refusing to touch %s: size %d is not the 512MiB backup partition" % (dev, ds))
 
+    if cmd == "verify" or (cmd == "status" and not path):
+        try:
+            size, sha = read_partition_payload(dev)
+        except Exception as e:
+            print("BACKUP_NOT_READY: %s" % e)
+            sys.exit(1)
+        print("BACKUP_OK: partition payload %d bytes sha256 %s" % (size, sha))
+        return
+
+    if not path:
+        raise SystemExit("Usage: %s %s DEV PAYLOAD" % (os.path.basename(__file__), cmd))
     if cmd == "status":
         try:
             size, sha = read_partition_payload(dev)
@@ -136,7 +150,17 @@ def main():
         return
 
     if cmd == "extract":
-        size, sha = read_partition_payload(dev, path)
+        tmp_out = path + ".partial"
+        try:
+            size, sha = read_partition_payload(dev, tmp_out)
+            os.replace(tmp_out, path)
+        except Exception as e:
+            if os.path.exists(tmp_out):
+                try:
+                    os.remove(tmp_out)
+                except OSError:
+                    pass
+            raise SystemExit("extract failed: %s" % e)
         print("Extracted from backup partition: %d bytes sha256 %s" % (size, sha))
         return
 
