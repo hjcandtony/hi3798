@@ -74,7 +74,8 @@ apt-get install -y --no-install-recommends \
   ubuntu-minimal \
   openssh-server \
   netplan.io \
-  ca-certificates
+  ca-certificates \
+  busybox-static
 apt-get clean
 rm -rf /var/lib/apt/lists/*
 '
@@ -202,8 +203,46 @@ sudo rm -rf "$ROOTFS_DIR"/var/cache/apt/archives/*.deb \
             "$ROOTFS_DIR"/var/log/*.log \
             "$ROOTFS_DIR"/var/log/apt/*
 
-echo "==> Running cleanliness gate (fails build on any residue/broken package)"
+echo "==> Integrating built-in factory-reset (backup partition mmcblk0p8 recovery)"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REC_SRC="$SCRIPT_DIR/recovery"
+[ -f "$REC_SRC/backup-part.py" ] || { echo "Missing $REC_SRC/backup-part.py" >&2; exit 1; }
+[ -f "$REC_SRC/factory-reset" ] || { echo "Missing $REC_SRC/factory-reset" >&2; exit 1; }
+[ -x "$ROOTFS_DIR/bin/busybox" ] || { echo "Static busybox not found at /bin/busybox" >&2; exit 1; }
+
+sudo mkdir -p "$ROOTFS_DIR/usr/lib/recovery"
+sudo cp -a "$REC_SRC/backup-part.py" "$ROOTFS_DIR/usr/lib/recovery/backup-part.py"
+sudo cp -f "$ROOTFS_DIR/bin/busybox" "$ROOTFS_DIR/usr/lib/recovery/busybox"
+sudo chmod 755 "$ROOTFS_DIR/usr/lib/recovery/backup-part.py" "$ROOTFS_DIR/usr/lib/recovery/busybox"
+sudo cp -a "$REC_SRC/factory-reset" "$ROOTFS_DIR/usr/local/sbin/factory-reset"
+sudo chmod 755 "$ROOTFS_DIR/usr/local/sbin/factory-reset"
+sudo ln -sf /usr/local/sbin/factory-reset "$ROOTFS_DIR/usr/local/sbin/reset-clean"
+# Shell syntax check of recovery script before packing
+bash -n "$ROOTFS_DIR/usr/local/sbin/factory-reset"
+
+# Build the pristine rootfs tarball (excludes virtual mount contents & the tarball itself)
+echo "==> Creating pristine recovery payload archive"
+sudo tar --numeric-owner -cpf - \
+  --exclude='./proc/*' \
+  --exclude='./sys/*' \
+  --exclude='./dev/*' \
+  --exclude='./run/*' \
+  --exclude='./tmp/*' \
+  --exclude='./var/tmp/*' \
+  --exclude='./usr/lib/recovery/payload.tar.gz' \
+  -C "$ROOTFS_DIR" . | sudo gzip -6 > "$ROOTFS_DIR/usr/lib/recovery/payload.tar.gz.tmp"
+sudo mv "$ROOTFS_DIR/usr/lib/recovery/payload.tar.gz.tmp" "$ROOTFS_DIR/usr/lib/recovery/payload.tar.gz"
+sudo chmod 644 "$ROOTFS_DIR/usr/lib/recovery/payload.tar.gz"
+ls -lh "$ROOTFS_DIR/usr/lib/recovery/payload.tar.gz"
+# Self-check: archive must contain key system and recovery files
+tar -tzf "$ROOTFS_DIR/usr/lib/recovery/payload.tar.gz" > /tmp/payload-list.txt
+for required in ./etc/shadow ./bin/busybox ./usr/local/sbin/factory-reset ./usr/lib/recovery/busybox ./etc/systemd/network/05-dhcp-mac.network; do
+  grep -qx "$required" /tmp/payload-list.txt || { echo "Payload archive missing $required" >&2; exit 1; }
+done
+rm -f /tmp/payload-list.txt
+echo "==> Recovery payload archive self-check OK"
+
+echo "==> Running cleanliness gate (fails build on any residue/broken package)"
 python3 "$SCRIPT_DIR/verify-clean.py" "$ROOTFS_DIR" "$WORKDIR/CLEANLINESS-REPORT.txt"
 
 echo "==> Creating ext4 image: ${IMAGE_OUT} (${IMAGE_SIZE_MB} MiB)"

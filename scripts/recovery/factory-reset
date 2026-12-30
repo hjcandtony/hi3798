@@ -1,0 +1,112 @@
+#!/bin/bash
+# Reset rootfs (/dev/mmcblk0p9) back to the clean factory build stored in this firmware.
+# No TTL needed. Runs the destructive phase from a tmpfs RAM environment with static busybox.
+#
+# Usage:
+#   factory-reset               Interactive confirmation, then reset and reboot
+#   factory-reset -y            No confirmation, reset immediately and reboot
+#   factory-reset --seed-only   Only write/verify the clean payload in backup partition (mmcblk0p8)
+set -e
+
+PAYLOAD_IN_ROOTFS="/usr/lib/recovery/payload.tar.gz"
+SEED_TOOL="/usr/lib/recovery/backup-part.py"
+BACKUP_DEV="/dev/mmcblk0p8"
+
+if [ "$(id -u)" != "0" ]; then
+  echo "Please run as root." >&2
+  exit 1
+fi
+
+if [ ! -b "$BACKUP_DEV" ]; then
+  echo "Backup device $BACKUP_DEV not found." >&2
+  exit 1
+fi
+if grep -q "^$BACKUP_DEV " /proc/mounts 2>/dev/null; then
+  echo "$BACKUP_DEV is mounted; refusing to continue." >&2
+  exit 1
+fi
+if [ ! -f "$PAYLOAD_IN_ROOTFS" ]; then
+  echo "Bundled payload missing: $PAYLOAD_IN_ROOTFS" >&2
+  exit 1
+fi
+
+MODE="${1:-}"
+if [ "$MODE" = "--seed-only" ]; then
+  python3 "$SEED_TOOL" seed "$BACKUP_DEV" "$PAYLOAD_IN_ROOTFS"
+  exit 0
+fi
+
+if [ "$MODE" != "-y" ] && [ "$MODE" != "--yes" ]; then
+  echo "==================================================================="
+  echo " Factory reset will ERASE everything on the rootfs (/) and restore"
+  echo " the clean minimal system from the built-in factory image."
+  echo " After reboot: host=EC6108V9C, root password=1234 (change on 1st login)."
+  echo " Type YES within 30 seconds to continue (or Ctrl+C to cancel):"
+  echo "==================================================================="
+  read -r -t 30 ans || ans=""
+  if [ "$ans" != "YES" ]; then
+    echo "Cancelled."
+    exit 1
+  fi
+fi
+
+echo "==> [1/4] Ensuring clean recovery payload is stored in backup partition ($BACKUP_DEV)"
+if ! python3 "$SEED_TOOL" status "$BACKUP_DEV" "$PAYLOAD_IN_ROOTFS"; then
+  python3 "$SEED_TOOL" seed "$BACKUP_DEV" "$PAYLOAD_IN_ROOTFS"
+fi
+
+echo "==> [2/4] Loading recovery payload and static busybox into RAM (tmpfs)"
+RAMDIR="/run/factory-reset-ram"
+umount -l "$RAMDIR" 2>/dev/null || true
+rm -rf "$RAMDIR"
+mkdir -p "$RAMDIR/bin" "$RAMDIR/oldroot"
+mount -t tmpfs -o size=256m tmpfs "$RAMDIR"
+mkdir -p "$RAMDIR/bin"
+
+cp -f /usr/lib/recovery/busybox "$RAMDIR/bin/busybox"
+chmod 755 "$RAMDIR/bin/busybox"
+for app in sh rm find tar zcat gzip dd sync reboot mount umount mkdir ls cat echo sleep; do
+  ln -sf /bin/busybox "$RAMDIR/bin/$app"
+done
+
+# Prefer the verified payload from the independent backup partition; fallback to bundled copy
+if python3 "$SEED_TOOL" extract "$BACKUP_DEV" "$RAMDIR/payload.tar.gz"; then
+  echo "    Using payload from backup partition."
+else
+  echo "    WARNING: backup partition read failed, using bundled payload copy."
+  cp -f "$PAYLOAD_IN_ROOTFS" "$RAMDIR/payload.tar.gz"
+fi
+
+cat > "$RAMDIR/work.sh" <<'EOS'
+#!/bin/sh
+export PATH=/bin
+cd /oldroot || /bin/busybox reboot -f
+echo "    Erasing old rootfs contents..."
+for p in /oldroot/* /oldroot/.[!.]* /oldroot/..?*; do
+  if [ -e "$p" ] || [ -L "$p" ]; then
+    /bin/busybox rm -rf "$p"
+  fi
+done
+/bin/busybox mkdir -p /oldroot/dev /oldroot/proc /oldroot/sys /oldroot/run /oldroot/tmp
+echo "    Unpacking clean factory rootfs..."
+/bin/busybox zcat /payload.tar.gz | /bin/busybox tar -xf - -C /oldroot
+/bin/busybox sync
+echo "    Reset complete. Rebooting now..."
+/bin/busybox reboot -f
+# Fallback if reboot binary failed
+/bin/busybox reboot
+EOS
+chmod 755 "$RAMDIR/work.sh"
+
+# Bind-mount current root (/) onto a mountpoint inside RAMDIR so chroot can see it as /oldroot
+mount --bind / "$RAMDIR/oldroot"
+
+echo "==> [3/4] Wiping rootfs and restoring clean system from RAM"
+sync
+set +e
+/usr/sbin/chroot "$RAMDIR" /bin/busybox sh /work.sh
+RC=$?
+
+echo "==> Recovery process exited with code $RC; forcing reboot as fallback"
+sync
+/sbin/reboot -f 2>/dev/null || /run/factory-reset-ram/bin/busybox reboot -f

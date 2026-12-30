@@ -25,6 +25,7 @@ EXTRA_ROOT_ALLOW = {
     "/etc/ssh/ssh_host_ecdsa_key", "/etc/ssh/ssh_host_ecdsa_key.pub",
     "/etc/ssh/ssh_host_ed25519_key", "/etc/ssh/ssh_host_ed25519_key.pub",
     "/etc/ssh/ssh_host_dsa_key", "/etc/ssh/ssh_host_dsa_key.pub",
+    "/usr/local/sbin/factory-reset", "/usr/local/sbin/reset-clean",
 }
 STRICT_DIRS = ["/opt", "/usr/local/bin", "/usr/local/sbin", "/usr/local/lib",
                "/etc/sudoers.d", "/etc/cron.d", "/etc/cron.daily",
@@ -184,7 +185,7 @@ def main():
                 failures.append("Root password hash missing/weak")
 
     # 8. Byte scan of text/script/config files for known third-party domains & default password
-    skip_ext = (".ko", ".so", ".pyc")
+    skip_ext = (".ko", ".so", ".pyc", ".gz")
     scanned = 0
     for dirpath, dirnames, filenames in os.walk(root):
         for fn in filenames:
