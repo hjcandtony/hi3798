@@ -178,6 +178,10 @@ if [ -f "$ROOTFS_DIR/etc/securetty" ] && ! grep -qx "ttyAMA0" "$ROOTFS_DIR/etc/s
   echo "ttyAMA0" | sudo tee -a "$ROOTFS_DIR/etc/securetty" >/dev/null
 fi
 
+# Remove official 'unminimize' helper (it lives in /usr/local/sbin outside dpkg lists and
+# would apt-install ubuntu-standard/manpages if ever run). Keep the system truly minimal.
+sudo rm -f "$ROOTFS_DIR/usr/local/sbin/unminimize" "$ROOTFS_DIR/etc/update-motd.d/60-unminimize"
+
 # Clear build-time logs/apt caches
 sudo rm -rf "$ROOTFS_DIR"/var/cache/apt/archives/*.deb \
             "$ROOTFS_DIR"/var/log/*.log \
