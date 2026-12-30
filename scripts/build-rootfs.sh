@@ -262,16 +262,29 @@ sudo tar --numeric-owner -cpf - \
 sudo mv "$PAYLOAD_BUILD_OUT" "$ROOTFS_DIR/usr/lib/recovery/payload.tar.gz"
 sudo chmod 644 "$ROOTFS_DIR/usr/lib/recovery/payload.tar.gz"
 ls -lh "$ROOTFS_DIR/usr/lib/recovery/payload.tar.gz"
-# Self-check: archive must contain key system and recovery files, and must NOT contain itself
-tar -tzf "$ROOTFS_DIR/usr/lib/recovery/payload.tar.gz" > /tmp/payload-list.txt
-if grep -q 'usr/lib/recovery/payload\.tar\.gz' /tmp/payload-list.txt; then
-  echo "Payload archive must not contain payload.tar.gz itself" >&2; exit 1
-fi
-for required in ./etc/shadow ./bin/busybox ./usr/local/sbin/factory-reset ./usr/lib/recovery/busybox ./etc/systemd/network/05-dhcp-mac.network ./root/RECOVERY-README.txt ./etc/motd; do
-  grep -qx "$required" /tmp/payload-list.txt || { echo "Payload archive missing $required" >&2; exit 1; }
+# Self-check: actually test-extract payload into a temp dir outside rootfs and verify runtime paths.
+# Note: Ubuntu 20.04 uses usrmerge (bin -> usr/bin, sbin -> usr/sbin, lib -> usr/lib symlinks),
+# so checking raw tar entry strings like './bin/busybox' would be a false negative.
+PAYLOAD_VERIFY_DIR="$WORKDIR/_payload_verify"
+sudo rm -rf "$PAYLOAD_VERIFY_DIR"
+sudo mkdir -p "$PAYLOAD_VERIFY_DIR"
+sudo tar -xzf "$ROOTFS_DIR/usr/lib/recovery/payload.tar.gz" -C "$PAYLOAD_VERIFY_DIR"
+for req in etc/shadow usr/bin/busybox bin/busybox usr/local/sbin/factory-reset usr/lib/recovery/busybox etc/systemd/network/05-dhcp-mac.network root/RECOVERY-README.txt etc/motd; do
+  if [ ! -e "$PAYLOAD_VERIFY_DIR/$req" ] && [ ! -L "$PAYLOAD_VERIFY_DIR/$req" ]; then
+    echo "Payload archive missing runtime path $req after test extraction" >&2
+    exit 1
+  fi
 done
-rm -f /tmp/payload-list.txt
-echo "==> Recovery payload archive self-check OK"
+if [ ! -x "$PAYLOAD_VERIFY_DIR/usr/local/sbin/factory-reset" ] || [ ! -x "$PAYLOAD_VERIFY_DIR/usr/lib/recovery/busybox" ]; then
+  echo "Executable bit missing on recovery binaries inside payload" >&2
+  exit 1
+fi
+if [ -e "$PAYLOAD_VERIFY_DIR/usr/lib/recovery/payload.tar.gz" ]; then
+  echo "Payload archive must not contain payload.tar.gz itself" >&2
+  exit 1
+fi
+sudo rm -rf "$PAYLOAD_VERIFY_DIR"
+echo "==> Recovery payload archive self-check OK (test-extracted and verified)"
 
 echo "==> Running cleanliness gate (fails build on any residue/broken package)"
 python3 "$SCRIPT_DIR/verify-clean.py" "$ROOTFS_DIR" "$WORKDIR/CLEANLINESS-REPORT.txt"
