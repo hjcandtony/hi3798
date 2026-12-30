@@ -102,13 +102,15 @@ cat > "$RAMDIR/work.sh" <<'EOS'
 export PATH=/bin
 cd /oldroot || /bin/busybox reboot -f
 echo "    Verifying recovery archive integrity before touching rootfs..."
-if ! /bin/busybox zcat /payload.tar.gz | /bin/busybox tar -tf - >/dev/null; then
+# Write tar listing to a regular file in tmpfs instead of /dev/null (works even without /dev in chroot)
+if ! /bin/busybox zcat /payload.tar.gz | /bin/busybox tar -tf - >/tar-check.list; then
   echo "    FATAL: archive failed integrity/decompress test. Rootfs NOT modified. Rebooting..."
   /bin/busybox sync
   /bin/busybox sleep 3
   /bin/busybox reboot -f
   exit 1
 fi
+/bin/busybox rm -f /tar-check.list
 echo "    Erasing old rootfs contents..."
 for p in /oldroot/* /oldroot/.[!.]* /oldroot/..?*; do
   if [ -e "$p" ] || [ -L "$p" ]; then
@@ -134,6 +136,10 @@ fi
 /bin/busybox reboot
 EOS
 chmod 755 "$RAMDIR/work.sh"
+
+# Provide /dev inside chroot (needed for /dev/null and other standard device files)
+mkdir -p "$RAMDIR/dev"
+mount --bind /dev "$RAMDIR/dev" || { touch "$RAMDIR/dev/null" 2>/dev/null || true; }
 
 # Bind-mount current root (/) onto a mountpoint inside RAMDIR so chroot can see it as /oldroot
 mount --bind / "$RAMDIR/oldroot"
