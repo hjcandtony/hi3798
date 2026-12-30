@@ -72,9 +72,11 @@ echo "==> [2/4] Loading recovery payload and static busybox into RAM (tmpfs)"
 RAMDIR="/run/factory-reset-ram"
 umount -l "$RAMDIR" 2>/dev/null || true
 rm -rf "$RAMDIR"
-mkdir -p "$RAMDIR/bin" "$RAMDIR/oldroot"
+# Create mountpoint first, then mount tmpfs, then create inner dirs ON the tmpfs
+# (creating them before mount hides them under the tmpfs mountpoint).
+mkdir -p "$RAMDIR"
 mount -t tmpfs tmpfs "$RAMDIR"
-mkdir -p "$RAMDIR/bin"
+mkdir -p "$RAMDIR/bin" "$RAMDIR/oldroot"
 
 cp -f /usr/lib/recovery/busybox "$RAMDIR/bin/busybox"
 chmod 755 "$RAMDIR/bin/busybox"
