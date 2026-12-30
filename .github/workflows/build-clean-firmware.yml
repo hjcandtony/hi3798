@@ -52,19 +52,28 @@ jobs:
         shell: bash
         run: |
           set -e
-          if curl -fsSLI "${BASE_URL}" >/dev/null 2>&1; then
-            URL="${BASE_URL}"
-          else
-            echo "Primary base URL unavailable, trying fallback"
-            URL="${BASE_URL_FALLBACK}"
-          fi
-          echo "Downloading: $URL"
-          curl -fL --retry 3 -o ubuntu-base.tar.gz "$URL"
-          echo "SHA256: $(sha256sum ubuntu-base.tar.gz | awk '{print $1}')"
+          URL=""
+          for cand in "${BASE_URL}" "${BASE_URL_FALLBACK}"; do
+            echo "Downloading: $cand"
+            if curl -fL --retry 3 --connect-timeout 20 -o ubuntu-base.tar.gz "$cand"; then
+              URL="$cand"
+              break
+            fi
+            echo "::warning::Download failed from $cand, trying next mirror"
+          done
+          test -n "$URL" || { echo "::error::All base URLs failed"; exit 1; }
+
+          ACTUAL_SUM="$(sha256sum ubuntu-base.tar.gz | awk '{print $1}')"
+          echo "Downloaded file: ubuntu-base.tar.gz ($(stat -c%s ubuntu-base.tar.gz) bytes)"
+          echo "SHA256: $ACTUAL_SUM"
           SUMS_URL="$(dirname "$URL")/SHA256SUMS"
-          if curl -fsSL -o SHA256SUMS.base "$SUMS_URL" 2>/dev/null; then
-            grep "ubuntu-base-20.04.5-base-armhf.tar.gz" SHA256SUMS.base | sha256sum -c - \
-              || { echo "::error::Ubuntu base checksum mismatch"; exit 1; }
+          if curl -fsSL --retry 3 -o SHA256SUMS.base "$SUMS_URL"; then
+            EXPECTED_SUM="$(grep 'ubuntu-base-20.04.5-base-armhf.tar.gz' SHA256SUMS.base | head -1 | awk '{print $1}' | tr 'A-F' 'a-f')"
+            echo "Expected SHA256 from official SHA256SUMS: $EXPECTED_SUM"
+            if [ -z "$EXPECTED_SUM" ] || [ "$ACTUAL_SUM" != "$EXPECTED_SUM" ]; then
+              echo "::error::Ubuntu base checksum mismatch"
+              exit 1
+            fi
             echo "Official checksum verified."
           else
             echo "::warning::SHA256SUMS not available at $SUMS_URL; continuing."
