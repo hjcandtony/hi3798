@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# Build a clean Ubuntu 20.04.5 armhf minimal rootfs image for Hi3798MV100.
+# Only official Ubuntu packages + factory kernel modules are included.
+# Must run on an x86_64 Linux host with qemu-user-static (GitHub Actions ubuntu-22.04).
+set -euo pipefail
+
+if [ "$#" -ne 8 ]; then
+  echo "Usage: $0 BASE_TAR BLOBS_DIR IMAGE_OUT SIZE_MB HOSTNAME APT_MIRROR ROOT_HASH_FILE SSH_PUBKEY_FILE" >&2
+  exit 2
+fi
+
+BASE_TAR="$1"
+BLOBS_DIR="$2"
+IMAGE_OUT="$3"
+IMAGE_SIZE_MB="$4"
+HOST_NAME="$5"
+APT_MIRROR="$6"
+ROOT_HASH_FILE="$7"
+SSH_PUBKEY_FILE="$8"
+
+WORKDIR="$(pwd)"
+ROOTFS_DIR="$WORKDIR/_rootfs"
+KVER="4.4.35_ecoo_81082668"
+
+cleanup() {
+  for p in dev/pts dev proc sys; do
+    if mountpoint -q "$ROOTFS_DIR/$p" 2>/dev/null; then
+      sudo umount -l "$ROOTFS_DIR/$p" 2>/dev/null || true
+    fi
+  done
+}
+trap cleanup EXIT
+
+echo "==> Preparing rootfs directory"
+sudo rm -rf "$ROOTFS_DIR"
+mkdir -p "$ROOTFS_DIR"
+sudo tar --numeric-owner -xzf "$BASE_TAR" -C "$ROOTFS_DIR"
+
+echo "==> Writing official apt sources"
+sudo tee "$ROOTFS_DIR/etc/apt/sources.list" >/dev/null <<EOF
+deb ${APT_MIRROR} focal main restricted universe multiverse
+deb ${APT_MIRROR} focal-updates main restricted universe multiverse
+deb ${APT_MIRROR} focal-security main restricted universe multiverse
+EOF
+sudo rm -f "$ROOTFS_DIR"/etc/apt/sources.list.d/*
+
+echo "==> Installing minimal official packages via qemu-arm-static"
+sudo cp /usr/bin/qemu-arm-static "$ROOTFS_DIR/usr/bin/"
+sudo cp /etc/resolv.conf "$ROOTFS_DIR/etc/resolv.conf"
+sudo tee "$ROOTFS_DIR/usr/sbin/policy-rc.d" >/dev/null <<'EOF'
+#!/bin/sh
+# Do not start services while building the rootfs
+exit 101
+EOF
+sudo chmod 755 "$ROOTFS_DIR/usr/sbin/policy-rc.d"
+
+sudo mkdir -p "$ROOTFS_DIR/dev/pts" "$ROOTFS_DIR/proc" "$ROOTFS_DIR/sys"
+sudo mount --bind /dev "$ROOTFS_DIR/dev"
+sudo mount --bind /proc "$ROOTFS_DIR/proc"
+sudo mount --bind /sys "$ROOTFS_DIR/sys"
+sudo mount --bind /dev/pts "$ROOTFS_DIR/dev/pts"
+
+sudo chroot "$ROOTFS_DIR" /usr/bin/qemu-arm-static /bin/bash -c '
+set -e
+export DEBIAN_FRONTEND=noninteractive
+export LANG=C.UTF-8
+apt-get update -o Acquire::Retries=3
+apt-get install -y --no-install-recommends \
+  ubuntu-minimal \
+  openssh-server \
+  netplan.io \
+  ca-certificates
+apt-get clean
+rm -rf /var/lib/apt/lists/*
+'
+cleanup
+
+echo "==> Removing qemu / policy-rc.d build helpers"
+sudo rm -f "$ROOTFS_DIR/usr/bin/qemu-arm-static" "$ROOTFS_DIR/usr/sbin/policy-rc.d"
+
+echo "==> Copying factory kernel modules (${KVER})"
+sudo mkdir -p "$ROOTFS_DIR/usr/lib/modules/${KVER}"
+sudo cp -a "${BLOBS_DIR}/modules/${KVER}/." "$ROOTFS_DIR/usr/lib/modules/${KVER}/"
+
+echo "==> Writing clean system configuration"
+echo "$HOST_NAME" | sudo tee "$ROOTFS_DIR/etc/hostname" >/dev/null
+sudo tee "$ROOTFS_DIR/etc/hosts" >/dev/null <<EOF
+127.0.0.1 localhost
+127.0.1.1 ${HOST_NAME}
+EOF
+
+# Same netplan config as the working reference device (networkd + DHCP on eth*)
+sudo mkdir -p "$ROOTFS_DIR/etc/netplan"
+sudo tee "$ROOTFS_DIR/etc/netplan/10-dhcp-all-interfaces.yaml" >/dev/null <<'EOF'
+network:
+  version: 2
+  renderer: networkd
+  ethernets:
+    all-eth-interfaces:
+      match:
+        name: "e*"
+      dhcp4: yes
+      dhcp6: yes
+      ipv6-privacy: yes
+EOF
+sudo chmod 600 "$ROOTFS_DIR/etc/netplan/10-dhcp-all-interfaces.yaml"
+
+sudo tee "$ROOTFS_DIR/etc/fstab" >/dev/null <<'EOF'
+tmpfs /tmp tmpfs defaults,nosuid 0 0
+EOF
+
+# Use precomputed SHA-512 crypt hash (plaintext password never enters repo or logs)
+PASS_HASH="$(tr -d '[:space:]' < "$ROOT_HASH_FILE")"
+case "$PASS_HASH" in
+  \$6\$*) ;;
+  *) echo "Invalid root password hash in $ROOT_HASH_FILE" >&2; exit 1 ;;
+esac
+sudo python3 - "$ROOTFS_DIR/etc/shadow" "$PASS_HASH" <<'PY'
+import sys
+path, phash = sys.argv[1], sys.argv[2]
+lines = open(path, "r", encoding="utf-8").read().splitlines()
+out = []
+for line in lines:
+    if line.startswith("root:"):
+        parts = line.split(":")
+        parts[1] = phash
+        line = ":".join(parts)
+    out.append(line)
+open(path, "w", encoding="utf-8").write("\n".join(out) + "\n")
+PY
+sudo chmod 640 "$ROOTFS_DIR/etc/shadow"
+
+# SSH hardening: no default password; key-only if a public key file is provided
+SSH_PUBKEY=""
+[ -f "$SSH_PUBKEY_FILE" ] && SSH_PUBKEY="$(tr -d '\r' < "$SSH_PUBKEY_FILE")"
+sudo mkdir -p "$ROOTFS_DIR/etc/ssh/sshd_config.d" "$ROOTFS_DIR/root/.ssh"
+if [ -n "$SSH_PUBKEY" ]; then
+  printf '%s\n' "$SSH_PUBKEY" | sudo tee "$ROOTFS_DIR/root/.ssh/authorized_keys" >/dev/null
+  sudo chmod 600 "$ROOTFS_DIR/root/.ssh/authorized_keys"
+  SSH_PASS_MODE="no"
+else
+  SSH_PASS_MODE="yes"
+fi
+sudo tee "$ROOTFS_DIR/etc/ssh/sshd_config.d/10-clean.conf" >/dev/null <<EOF
+PermitRootLogin yes
+PubkeyAuthentication yes
+PasswordAuthentication ${SSH_PASS_MODE}
+PermitEmptyPasswords no
+X11Forwarding no
+EOF
+sudo chmod 644 "$ROOTFS_DIR/etc/ssh/sshd_config.d/10-clean.conf"
+sudo chmod 700 "$ROOTFS_DIR/root/.ssh"
+sudo chown -R 0:0 "$ROOTFS_DIR/root"
+
+# systemd-networkd + resolved for DHCP/DNS; sshd; serial console on ttyAMA0 for TTL rescue
+sudo mkdir -p "$ROOTFS_DIR/etc/systemd/system/multi-user.target.wants"
+unit_path() {
+  for base in /lib/systemd/system /usr/lib/systemd/system; do
+    if [ -e "$ROOTFS_DIR$base/$1" ]; then echo "$base/$1"; return 0; fi
+  done
+  return 1
+}
+for unit in ssh.service systemd-networkd.service systemd-resolved.service; do
+  sudo ln -sf "$(unit_path "$unit")" \
+    "$ROOTFS_DIR/etc/systemd/system/multi-user.target.wants/${unit}"
+done
+sudo ln -sf "$(unit_path serial-getty@.service)" \
+  "$ROOTFS_DIR/etc/systemd/system/multi-user.target.wants/serial-getty@ttyAMA0.service"
+sudo rm -f "$ROOTFS_DIR/etc/resolv.conf"
+sudo ln -s /run/systemd/resolve/stub-resolv.conf "$ROOTFS_DIR/etc/resolv.conf"
+if [ -f "$ROOTFS_DIR/etc/securetty" ] && ! grep -qx "ttyAMA0" "$ROOTFS_DIR/etc/securetty"; then
+  echo "ttyAMA0" | sudo tee -a "$ROOTFS_DIR/etc/securetty" >/dev/null
+fi
+
+# Clear build-time logs/apt caches
+sudo rm -rf "$ROOTFS_DIR"/var/cache/apt/archives/*.deb \
+            "$ROOTFS_DIR"/var/log/*.log \
+            "$ROOTFS_DIR"/var/log/apt/*
+
+echo "==> Running cleanliness gate (fails build on any residue/broken package)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+python3 "$SCRIPT_DIR/verify-clean.py" "$ROOTFS_DIR" "$WORKDIR/CLEANLINESS-REPORT.txt"
+
+echo "==> Creating ext4 image: ${IMAGE_OUT} (${IMAGE_SIZE_MB} MiB)"
+sudo rm -f "$IMAGE_OUT"
+sudo mkfs.ext4 -F -L rootfs -b 4096 -O ^64bit,^metadata_csum \
+  -d "$ROOTFS_DIR" "$IMAGE_OUT" "${IMAGE_SIZE_MB}M"
+sudo chown "$(id -u):$(id -g)" "$IMAGE_OUT"
+ls -lh "$IMAGE_OUT"

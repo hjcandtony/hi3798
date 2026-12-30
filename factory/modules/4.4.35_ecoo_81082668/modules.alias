@@ -1,0 +1,6 @@
+# Aliases extracted from modules themselves.
+alias usb:v07B8p8179d*dc*dsc*dp*ic*isc*ip*in* rtl8188eu
+alias usb:v0BDAp0179d*dc*dsc*dp*ic*isc*ip*in* rtl8188eu
+alias usb:v0BDAp8179d*dc*dsc*dp*ic*isc*ip*in* rtl8188eu
+alias usb:v0BDApF179d*dc*dsc*dp*icFFiscFFipFFin* rtl8188fu
+alias pci:v0000110Ad00002102sv*sd*bc*sc*i* dscc4

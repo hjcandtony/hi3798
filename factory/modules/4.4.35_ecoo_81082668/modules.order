@@ -1,0 +1,5 @@
+kernel/drivers/hisilicon/misc/hrtimer_test.ko
+kernel/drivers/msp/ddr/ddr.ko
+kernel/drivers/wifi/usb_rtl8188eu/rtl8188EUS_linux_v4.3.24_16705.20160509/rtl8188eu.ko
+kernel/drivers/wifi/usb_rtl8188fu/rtl8188FU_linux_v4.3.23.6_20964.20170110/rtl8188fu.ko
+kernel/drivers/net/wan/dscc4.ko
