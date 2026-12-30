@@ -46,7 +46,12 @@ sudo rm -f "$ROOTFS_DIR"/etc/apt/sources.list.d/*
 
 echo "==> Installing minimal official packages via qemu-arm-static"
 sudo cp /usr/bin/qemu-arm-static "$ROOTFS_DIR/usr/bin/"
-sudo cp /etc/resolv.conf "$ROOTFS_DIR/etc/resolv.conf"
+# Write reliable public DNS into chroot (host resolv.conf may point to 127.0.0.53)
+sudo rm -f "$ROOTFS_DIR/etc/resolv.conf"
+sudo tee "$ROOTFS_DIR/etc/resolv.conf" >/dev/null <<'EOF'
+nameserver 223.5.5.5
+nameserver 8.8.8.8
+EOF
 sudo tee "$ROOTFS_DIR/usr/sbin/policy-rc.d" >/dev/null <<'EOF'
 #!/bin/sh
 # Do not start services while building the rootfs
@@ -106,6 +111,7 @@ EOF
 sudo chmod 600 "$ROOTFS_DIR/etc/netplan/10-dhcp-all-interfaces.yaml"
 
 sudo tee "$ROOTFS_DIR/etc/fstab" >/dev/null <<'EOF'
+/dev/mmcblk0p9 / ext4 defaults 0 1
 tmpfs /tmp tmpfs defaults,nosuid 0 0
 EOF
 

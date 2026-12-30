@@ -114,12 +114,27 @@ def main():
             if in_wants:
                 if not os.path.islink(full):
                     failures.append("Non-symlink unit in .wants: %s" % rel)
-                elif not os.path.exists(full):
-                    failures.append("Broken unit symlink: %s" % rel)
+                else:
+                    # Resolve symlink inside ROOTFS, not on the GitHub host filesystem
+                    link = os.readlink(full)
+                    target_full = (os.path.normpath(os.path.join(root, link.lstrip("/")))
+                                   if link.startswith("/")
+                                   else os.path.normpath(os.path.join(dirpath, link)))
+                    rel_target = target_full[len(root):].replace(os.sep, "/")
+                    if not os.path.isfile(target_full):
+                        failures.append("Broken unit symlink in rootfs: %s -> %s" % (rel, link))
+                    elif rel_target not in owned:
+                        failures.append("Unit symlink points to unpackaged file: %s -> %s" % (rel, rel_target))
             else:
                 # must correspond to a packaged unit or be explicitly enabled symlink
-                target = os.path.realpath(full)
-                rel_target = target[len(root):].replace(os.sep, "/")
+                if os.path.islink(full):
+                    link = os.readlink(full)
+                    target_full = (os.path.normpath(os.path.join(root, link.lstrip("/")))
+                                   if link.startswith("/")
+                                   else os.path.normpath(os.path.join(dirpath, link)))
+                    rel_target = target_full[len(root):].replace(os.sep, "/")
+                else:
+                    rel_target = rel
                 if rel not in owned and rel_target not in owned:
                     failures.append("Custom/unpackaged systemd unit: %s" % rel)
     log("PASS: systemd unit ownership check done")
