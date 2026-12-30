@@ -244,8 +244,11 @@ sudo tee "$ROOTFS_DIR/etc/motd" >/dev/null <<'EOF'
 EOF
 sudo chmod 644 "$ROOTFS_DIR/etc/motd"
 
-# Build the pristine rootfs tarball (excludes virtual mount contents & the tarball itself)
+# Build the pristine rootfs tarball OUTSIDE ROOTFS_DIR (avoids tar reading its own output file)
 echo "==> Creating pristine recovery payload archive"
+sudo rm -f "$ROOTFS_DIR/usr/lib/recovery/payload.tar.gz" "$ROOTFS_DIR/usr/lib/recovery/payload.tar.gz.tmp"
+PAYLOAD_BUILD_OUT="$WORKDIR/payload-build.tar.gz"
+sudo rm -f "$PAYLOAD_BUILD_OUT"
 sudo tar --numeric-owner -cpf - \
   --exclude='./proc/*' \
   --exclude='./sys/*' \
@@ -254,12 +257,16 @@ sudo tar --numeric-owner -cpf - \
   --exclude='./tmp/*' \
   --exclude='./var/tmp/*' \
   --exclude='./usr/lib/recovery/payload.tar.gz' \
-  -C "$ROOTFS_DIR" . | sudo gzip -6 > "$ROOTFS_DIR/usr/lib/recovery/payload.tar.gz.tmp"
-sudo mv "$ROOTFS_DIR/usr/lib/recovery/payload.tar.gz.tmp" "$ROOTFS_DIR/usr/lib/recovery/payload.tar.gz"
+  --exclude='./usr/lib/recovery/payload.tar.gz.tmp' \
+  -C "$ROOTFS_DIR" . | sudo gzip -6 > "$PAYLOAD_BUILD_OUT"
+sudo mv "$PAYLOAD_BUILD_OUT" "$ROOTFS_DIR/usr/lib/recovery/payload.tar.gz"
 sudo chmod 644 "$ROOTFS_DIR/usr/lib/recovery/payload.tar.gz"
 ls -lh "$ROOTFS_DIR/usr/lib/recovery/payload.tar.gz"
-# Self-check: archive must contain key system and recovery files
+# Self-check: archive must contain key system and recovery files, and must NOT contain itself
 tar -tzf "$ROOTFS_DIR/usr/lib/recovery/payload.tar.gz" > /tmp/payload-list.txt
+if grep -q 'usr/lib/recovery/payload\.tar\.gz' /tmp/payload-list.txt; then
+  echo "Payload archive must not contain payload.tar.gz itself" >&2; exit 1
+fi
 for required in ./etc/shadow ./bin/busybox ./usr/local/sbin/factory-reset ./usr/lib/recovery/busybox ./etc/systemd/network/05-dhcp-mac.network ./root/RECOVERY-README.txt ./etc/motd; do
   grep -qx "$required" /tmp/payload-list.txt || { echo "Payload archive missing $required" >&2; exit 1; }
 done
